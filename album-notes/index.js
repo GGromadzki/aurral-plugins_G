@@ -112,11 +112,47 @@ async function fetchMbJson(url) {
 async function fetchMbRating(releaseGroupMbid) {
   if (!releaseGroupMbid) return null;
   const data = await fetchMbJson(
-    `https://musicbrainz.org/ws/2/release-group/${encodeURIComponent(releaseGroupMbid)}?inc=ratings&fmt=json`,
+    `https://musicbrainz.org/ws/2/release-group/${encodeURIComponent(releaseGroupMbid)}?inc=ratings%2Burl-rels&fmt=json`,
   );
+  const rymUrl = (data?.relations || [])
+    .map((rel) => rel?.url?.resource || "")
+    .find((u) => /rateyourmusic\.com\/release\//.test(u)) || null;
   const r = data?.rating;
   if (!r || !Number(r.value) || !Number(r["votes-count"])) return null;
-  return { value: Number(r.value), votes: Number(r["votes-count"]), source: "MusicBrainz" };
+  return { value: Number(r.value), votes: Number(r["votes-count"]), source: "MusicBrainz", rymUrl };
+}
+
+// --- Rate Your Music link ---------------------------------------------------
+// Preferred: the RYM URL editors linked on the MusicBrainz release group
+// (above). Fallback: RYM's slug scheme — lowercase, diacritics stripped,
+// punctuation removed, spaces to hyphens:
+//   https://rateyourmusic.com/release/album/<artist-slug>/<album-slug>/
+
+function rymSlug(text) {
+  return String(text || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^\w\s-]/g, "")
+    .replace(/[\s_]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "");
+}
+
+function constructRymUrl(album) {
+  const title = String(album?.title || "")
+    .replace(/\s*\(.*?\)\s*$/, "")
+    .replace(/\s*\[.*?\]\s*$/, "")
+    .trim();
+  // Main credit only: "A with B" / "A, B" / "A feat. B" -> RYM main artist is A.
+  const artist = String(album?.artist || "")
+    .split(/\s+(?:with|feat\.?|featuring)\s+/i)[0]
+    .split(",")[0]
+    .trim();
+  const a = rymSlug(artist);
+  const t = rymSlug(title);
+  if (!a || !t) return null;
+  return `https://rateyourmusic.com/release/album/${a}/${t}/`;
 }
 
 async function fetchMbReleaseRating(mbid) {
@@ -248,7 +284,13 @@ async function gather(album, settings, dataFolder) {
   if (!rating && wiki?.title && Date.now() - started < 3200)
     wikiScores = await fetchWikiScores(wiki.title, lang).catch(() => []);
 
-  const entry = { at: Date.now(), wiki, rating, wikiScores };
+  const entry = {
+    at: Date.now(),
+    wiki,
+    rating,
+    wikiScores,
+    rymUrl: rating?.rymUrl || constructRymUrl(album),
+  };
   // Don't cache "no rating anywhere" when a retryable source exists: MB and
   // Discogs both fail transiently, and a cached null would hide the rating
   // for the whole TTL.
@@ -274,7 +316,9 @@ export default {
   sections: {
     async album({ settings, dataFolder, album }) {
       if (!album?.title) return null;
-      const { wiki, rating, wikiScores } = await gather(album, settings, dataFolder).catch(() => ({}));
+      const gathered = await gather(album, settings, dataFolder).catch(() => ({}));
+      const { wiki, rating, wikiScores } = gathered;
+      const rymUrl = gathered.rymUrl || constructRymUrl(album);
       if (!wiki?.url && !rating?.value && !wikiScores?.length) return null;
 
       const items = [];
@@ -308,6 +352,23 @@ export default {
               : {}),
             items,
           },
+          ...(rymUrl
+            ? [
+                {
+                  type: "links",
+                  id: "album-notes-rym",
+                  title: "Rate Your Music",
+                  items: [
+                    {
+                      id: "rym",
+                      title: "Check on RYM",
+                      detail: `${album.artist || ""} — ${album.title}`,
+                      destination: { type: "url", url: rymUrl },
+                    },
+                  ],
+                },
+              ]
+            : []),
         ],
       };
     },

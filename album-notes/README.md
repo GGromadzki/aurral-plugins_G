@@ -11,6 +11,8 @@ In order, first hit wins:
 3. Discogs community rating (only with a token set, see below),
 4. Review scores parsed from the album's Wikipedia article.
 
+Alongside the Wikipedia link, the section adds a **Check on RYM** link to the album's Rate Your Music page (`rateyourmusic.com/release/album/<artist>/<album>/`). The URL comes from the release group's MusicBrainz URL relations when editors linked it, otherwise it is constructed from the artist and album slugs.
+
 If nothing is found, the section simply doesn't render.
 
 ## Settings

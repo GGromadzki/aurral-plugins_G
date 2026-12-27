@@ -39,9 +39,9 @@
     {
       "id": "album-notes",
       "name": "Album Notes",
-      "version": "0.5.0",
+      "version": "0.6.0",
       "api": 2,
-      "description": "At the top of album pages: a star rating (MusicBrainz, then Discogs, then Wikipedia review scores) and a link to the album's Wikipedia article. No article text is fetched.",
+      "description": "At the top of album pages: a star rating (MusicBrainz, then Discogs, then Wikipedia review scores), a link to the album's Wikipedia article, and a \"Check on RYM\" link to Rate Your Music. No article text is fetched.",
       "uses": [
         "en.wikipedia.org",
         "pl.wikipedia.org",
