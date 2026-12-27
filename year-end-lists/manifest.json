@@ -1,7 +1,7 @@
 {
   "id": "year-end-lists",
   "name": "Year-End Lists",
-  "version": "0.9.1",
+  "version": "0.10.0",
   "api": 2,
   "requires": [
     "pages",
@@ -15,8 +15,7 @@
     "api.deezer.com",
     "itunes.apple.com",
     "musicbrainz.org",
-    "placehold.co",
-    "Crawl4AI (self-hosted)"
+    "placehold.co"
   ],
   "schedule": "24h",
   "actions": [
@@ -37,26 +36,6 @@
     }
   ],
   "settings": [
-    {
-      "key": "crawl4aiUrl",
-      "label": "Crawl4AI URL",
-      "type": "text",
-      "default": "http://localhost:11235",
-      "help": "Self-hosted Crawl4AI service used to render JS-heavy publication pages for direct lists."
-    },
-    {
-      "key": "crawl4aiToken",
-      "label": "Crawl4AI token (optional override)",
-      "type": "password",
-      "help": "Leave empty to read the token from the token file below."
-    },
-    {
-      "key": "crawl4aiTokenFile",
-      "label": "Crawl4AI token file",
-      "type": "text",
-      "default": "/run/secrets/crawl4ai-token",
-      "help": "Server-side file containing the Crawl4AI API token."
-    },
     {
       "key": "defaultYear",
       "label": "Default year",

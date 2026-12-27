@@ -66,11 +66,12 @@ const SUPPORTED_YEARS = Array.from({ length: 2026 - 2012 + 1 }, (_, i) => 2026 -
 // Direct publication lists not carried by yearendlists.com, verified
 // accessible + parseable from this server (others from the source index
 // were rejected: 403/404/JS-only). Only verified years are listed.
+// Slant Magazine and Norman Records are intentionally absent: they block
+// direct fetches (403) and this plugin does not render pages via Crawl4AI.
 const EXTRA_LISTS = {
   "billboard": {
     "publication": "Billboard",
     "kind": "billboard",
-    "via": "direct",
     "urls": {
       "2022": "https://www.billboard.com/lists/best-albums-2022/",
       "2023": "https://www.billboard.com/lists/best-albums-2023/",
@@ -82,7 +83,6 @@ const EXTRA_LISTS = {
   "gorilla": {
     "publication": "Gorilla vs. Bear",
     "kind": "rankpipe",
-    "via": "crawl4ai",
     "urls": {
       "2026": "https://www.gorillavsbear.net/gorilla-vs-bears-albums-of-2026/",
       "2025": "https://www.gorillavsbear.net/gorilla-vs-bears-albums-of-2025/",
@@ -97,26 +97,9 @@ const EXTRA_LISTS = {
       "2012": "https://www.gorillavsbear.net/gorilla-vs-bears-albums-of-2012/"
     }
   },
-  "slant": {
-    "publication": "Slant Magazine",
-    "kind": "numbered",
-    "via": "crawl4ai",
-    "urls": {
-      "2025": "https://www.slantmagazine.com/music/the-50-best-albums-of-2025/",
-      "2024": "https://www.slantmagazine.com/music/the-50-best-albums-of-2024/",
-      "2023": "https://www.slantmagazine.com/music/the-50-best-albums-of-2023/",
-      "2022": "https://www.slantmagazine.com/music/the-50-best-albums-of-2022/",
-      "2021": "https://www.slantmagazine.com/music/the-50-best-albums-of-2021/",
-      "2020": "https://www.slantmagazine.com/music/the-50-best-albums-of-2020/",
-      "2018": "https://www.slantmagazine.com/music/the-25-best-albums-of-2018/",
-      "2017": "https://www.slantmagazine.com/music/the-25-best-albums-of-2017/",
-      "2014": "https://www.slantmagazine.com/music/the-25-best-albums-of-2014/"
-    }
-  },
   "pitchfork": {
     "publication": "Pitchfork",
     "kind": "emheading",
-    "via": "direct",
     "urls": {
       "2025": "https://pitchfork.com/features/lists-and-guides/best-albums-2025/",
       "2024": "https://pitchfork.com/features/lists-and-guides/best-albums-2024/",
@@ -131,7 +114,6 @@ const EXTRA_LISTS = {
   "decibel": {
     "publication": "Decibel",
     "kind": "rankpipe",
-    "via": "crawl4ai",
     "urls": {
       "2023": "https://www.decibelmagazine.com/2023/11/16/spoiler-here-are-decibels-top-40-albums-of-2023/",
       "2019": "https://www.decibelmagazine.com/2019/11/12/spoiler-here-are-decibels-top-40-albums-of-2019/",
@@ -141,7 +123,6 @@ const EXTRA_LISTS = {
   "treble": {
     "publication": "Treble",
     "kind": "numbered",
-    "via": "direct",
     "urls": {
       "2024": "https://www.treblezine.com/the-50-best-albums-of-2024/",
       "2021": "https://www.treblezine.com/the-50-best-albums-of-2021/"
@@ -150,32 +131,13 @@ const EXTRA_LISTS = {
   "complex": {
     "publication": "Complex",
     "kind": "emheading",
-    "via": "direct",
     "urls": {
       "2024": "https://www.complex.com/music/a/tracewilliamcowen/best-albums-of-2024"
-    }
-  },
-  "norman": {
-    "publication": "Norman Records",
-    "kind": "numbered",
-    "via": "crawl4ai",
-    "urls": {
-      "2021": "https://www.normanrecords.com/features/albums-of-the-year-2021",
-      "2020": "https://www.normanrecords.com/features/albums-of-the-year-2020",
-      "2019": "https://www.normanrecords.com/features/albums-of-the-year-2019",
-      "2018": "https://www.normanrecords.com/features/albums-of-the-year-2018",
-      "2017": "https://www.normanrecords.com/features/albums-of-the-year-2017",
-      "2016": "https://www.normanrecords.com/features/albums-of-the-year-2016",
-      "2015": "https://www.normanrecords.com/features/albums-of-the-year-2015",
-      "2014": "https://www.normanrecords.com/features/albums-of-the-year-2014",
-      "2013": "https://www.normanrecords.com/features/albums-of-the-year-2013",
-      "2012": "https://www.normanrecords.com/features/albums-of-the-year-2012"
     }
   },
   "vulture": {
     "publication": "Vulture",
     "kind": "numbered",
-    "via": "crawl4ai",
     "urls": {
       "2024": "https://www.vulture.com/article/best-albums-2024.html",
       "2022": "https://www.vulture.com/article/best-albums-2022.html",
@@ -627,8 +589,11 @@ function albumTitleMatch(want, have, haveKeys = null) {
 }
 
 function isGenericTitle(s) {
-  const t = norm(s);
-  return t.length <= 5 || t.split(' ').filter(Boolean).length <= 1;
+  // Only truly short titles ("U", "Race") are ambiguous enough across years
+  // to need the release-year guard; a long one-word title ("Bossanova",
+  // "Doolittle") identifies the album on its own, including in catalog /
+  // reissue lists published in a later year.
+  return norm(s).length <= 5;
 }
 
 function releaseYearOf(album) {
@@ -1016,50 +981,9 @@ function parseExtraList(html, kind) {
   return items;
 }
 
-async function fetchViaCrawl4ai(base, token, url, timeoutMs) {
-  const ctrl = new AbortController();
-  const t = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    const res = await fetch(`${String(base).replace(/\/+$/, '')}/html`, {
-      signal: ctrl.signal,
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-      body: JSON.stringify({ url }),
-    });
-    if (!res.ok) throw new Error(`Crawl4AI HTTP ${res.status}`);
-    const data = await res.json().catch(() => null);
-    let html = data?.html || '';
-    if (html && typeof html === 'object') html = html.html || '';
-    if (!html) throw new Error('Crawl4AI returned no HTML');
-    return html;
-  } finally {
-    clearTimeout(t);
-  }
-}
-
-async function crawl4aiToken(settings) {
-  if (settings?.crawl4aiToken) return String(settings.crawl4aiToken);
-  const file = settings?.crawl4aiTokenFile;
-  if (file) {
-    try {
-      const { readFile } = await import('node:fs/promises');
-      return (await readFile(String(file), 'utf8')).trim();
-    } catch {
-      return '';
-    }
-  }
-  return '';
-}
-
 async function fetchExtraHtml(url, extra, settings, timeoutMs = 4500) {
-  if (extra?.via === 'crawl4ai' && settings?.crawl4aiUrl) {
-    const token = await crawl4aiToken(settings);
-    try {
-      return await fetchViaCrawl4ai(settings.crawl4aiUrl, token, url, timeoutMs);
-    } catch (e) {
-      console.log(`Crawl4AI fetch failed for ${url} (${e.message}), falling back to direct fetch`);
-    }
-  }
+  // Direct fetch only — no headless rendering. Sources that block direct
+  // fetches are not listed in EXTRA_LISTS.
   return fetchText(url, Math.min(timeoutMs + 8000, 12000));
 }
 
@@ -1153,7 +1077,7 @@ function yearCards(currentYear, homeYear) {
 function loadingPage(title) {
   return {
     header: { title, label: 'Year-End Lists' },
-    sections: [{ type: 'text', body: 'This page is still being fetched from the source — reload in a few seconds.' }],
+    sections: [{ type: 'text', body: 'This list could not be loaded yet — the source may be slow or blocking direct access. Reload to retry.' }],
   };
 }
 
@@ -1265,11 +1189,12 @@ async function renderListPage(year, list, dataFolder, userApi, pageStartedAt = D
         ? { type: 'artist', artistId: aid }
         : (parts[0].candidate.mbid ? { type: 'artist', mbid: parts[0].candidate.mbid } : undefined);
     }
+    const rankLabel = it.rank ?? it.position ?? '–';
     return {
-      id: `${it.rank}-${norm(it.artist)}-${norm(it.album)}`.slice(0, 120),
+      id: `${rankLabel}-${norm(it.artist)}-${norm(it.album)}`.slice(0, 120),
       title: it.inLibrary === true ? `${it.album} ✓` : it.album,
       detail: it.artist,
-      meta: `#${it.rank} · ${status}`,
+      meta: `#${rankLabel} · ${status}`,
       artworkUrl: it.artworkUrl || null,
       destination: dest,
       actions: actions.length ? actions : undefined,
