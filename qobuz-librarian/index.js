@@ -214,7 +214,8 @@ function normalize(text) {
 }
 
 // Fallback when QL reports no filed count: count audio files in the album
-// folder inside the mounted QL music dir.
+// folder inside the mounted QL music dir. (The guard above keeps this
+// plugin out of an overloaded QL queue in the first place.)
 async function countFiledFiles(settings, artist, title) {
   const root = String(settings?.musicDir || "/ql-music").trim();
   if (!root || !title) return 0;
@@ -292,6 +293,17 @@ export default {
     async downloadAlbum({ settings, result, album }) {
       if (!result?.id) throw new Error("QL download needs a Qobuz album id");
       await requireWebMode(settings);
+      // Queue guard: past the threshold, refuse so Aurral falls through to
+      // the next source instead of piling more work into QL.
+      const thresholdRaw = Number(settings?.queueThreshold);
+      const threshold = Number.isFinite(thresholdRaw) && thresholdRaw >= 1 ? Math.floor(thresholdRaw) : 15;
+      const countRes = await ql("/api/queue/count", settings).catch(() => null);
+      if (countRes?.ok) {
+        const body = await countRes.json().catch(() => ({}));
+        const active = Number(body.count || 0);
+        if (active > threshold)
+          throw new Error(`QL queue is full (${active} active, limit ${threshold}) — falling back to the next source`);
+      }
       const res = await postForm(settings, "/download", { album_id: result.id });
       const location = res.headers.get("location") || "";
       const body = location ? "" : await res.text().catch(() => "");

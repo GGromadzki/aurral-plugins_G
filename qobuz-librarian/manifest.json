@@ -1,7 +1,7 @@
 {
   "id": "qobuz-librarian",
   "name": "Qobuz Librarian",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "api": 2,
   "description": "Downloads albums through Qobuz Librarian (streamrip + beets). QL files each album into the library itself, and Aurral plays it from there.",
   "uses": [
@@ -22,6 +22,15 @@
       "type": "password",
       "required": true,
       "help": "Value of the ql_session_8666 cookie in your browser (DevTools → Application → Cookies for the QL address), while signed in to QL. Needed because the plugin queues downloads through the web UI."
+    },
+    {
+      "key": "queueThreshold",
+      "label": "Max QL queue",
+      "type": "number",
+      "default": 15,
+      "min": 1,
+      "max": 100,
+      "help": "When QL already has more active jobs (running + pending) than this, this plugin refuses new downloads so Aurral falls through to the next source. Leave at 15 to match QL → Tidarr Overflow."
     },
     {
       "key": "musicDir",

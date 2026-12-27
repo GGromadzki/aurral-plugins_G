@@ -4,7 +4,7 @@
     {
       "id": "qobuz-librarian",
       "name": "Qobuz Librarian",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "api": 2,
       "description": "Downloads albums through Qobuz Librarian (streamrip + beets). QL files each album into the library itself, and Aurral plays it from there.",
       "uses": [
@@ -25,6 +25,15 @@
           "type": "password",
           "required": true,
           "help": "Value of the ql_session_8666 cookie in your browser (DevTools → Application → Cookies for the QL address), while signed in to QL. Needed because the plugin queues downloads through the web UI."
+        },
+        {
+          "key": "queueThreshold",
+          "label": "Max QL queue",
+          "type": "number",
+          "default": 15,
+          "min": 1,
+          "max": 100,
+          "help": "When QL already has more active jobs (running + pending) than this, this plugin refuses new downloads so Aurral falls through to the next source. Leave at 15 to match QL → Tidarr Overflow."
         },
         {
           "key": "musicDir",
@@ -102,6 +111,63 @@
       ],
       "test": true,
       "apiAccess": true
+    },
+    {
+      "id": "ql-tidarr-overflow",
+      "name": "QL → Tidarr Overflow",
+      "version": "0.2.0",
+      "api": 1,
+      "description": "When Qobuz Librarian's download queue grows past a threshold, moves the newest queued album downloads to Tidarr (Tidal) instead. Albums Tidarr cannot match stay in QL.",
+      "uses": [
+        "Your Qobuz Librarian server",
+        "Your Tidarr server"
+      ],
+      "schedule": "15m",
+      "settings": [
+        {
+          "key": "qlUrl",
+          "label": "Qobuz Librarian URL",
+          "type": "text",
+          "default": "http://192.168.100.14:8666",
+          "help": "Web URL of your Qobuz Librarian server."
+        },
+        {
+          "key": "qlCookie",
+          "label": "QL session cookie",
+          "type": "password",
+          "help": "Value of the ql_session_8666 cookie in your browser (DevTools → Application → Cookies for the QL address), while signed in to QL. Same cookie as in the Qobuz Librarian plugin settings."
+        },
+        {
+          "key": "tidarrUrl",
+          "label": "Tidarr URL",
+          "type": "text",
+          "default": "http://192.168.100.14:8484",
+          "help": "Web URL of your Tidarr server."
+        },
+        {
+          "key": "tidarrApiKey",
+          "label": "Tidarr API key",
+          "type": "password",
+          "help": "Contents of Tidarr's .tidarr-api-key file (or the key shown in Tidarr settings)."
+        },
+        {
+          "key": "threshold",
+          "label": "Queue threshold",
+          "type": "number",
+          "default": 15,
+          "min": 1,
+          "max": 100,
+          "help": "How many active QL jobs (running + pending) stay in QL. Newer pending jobs beyond this move to Tidarr."
+        },
+        {
+          "key": "dryRun",
+          "label": "Dry run",
+          "type": "boolean",
+          "default": true,
+          "help": "Logs what would move, without submitting to Tidarr or cancelling QL jobs."
+        }
+      ],
+      "test": true
     }
   ]
 }
