@@ -30,7 +30,7 @@
           "key": "queueThreshold",
           "label": "Max QL queue",
           "type": "number",
-          "default": 15,
+          "default": 10,
           "min": 1,
           "max": 100,
           "help": "When QL already has more active jobs (running + pending) than this, this plugin refuses new downloads so Aurral falls through to the next source. Leave at 15 to match QL → Tidarr Overflow."
@@ -115,7 +115,7 @@
     {
       "id": "ql-tidarr-overflow",
       "name": "QL → Tidarr Overflow",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "api": 1,
       "description": "When Qobuz Librarian's download queue grows past a threshold, moves the newest queued album downloads to Tidarr (Tidal) instead. Albums Tidarr cannot match stay in QL.",
       "uses": [
@@ -154,7 +154,7 @@
           "key": "threshold",
           "label": "Queue threshold",
           "type": "number",
-          "default": 15,
+          "default": 10,
           "min": 1,
           "max": 100,
           "help": "How many active QL jobs (running + pending) stay in QL. Newer pending jobs beyond this move to Tidarr."

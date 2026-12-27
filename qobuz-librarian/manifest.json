@@ -27,7 +27,7 @@
       "key": "queueThreshold",
       "label": "Max QL queue",
       "type": "number",
-      "default": 15,
+      "default": 10,
       "min": 1,
       "max": 100,
       "help": "When QL already has more active jobs (running + pending) than this, this plugin refuses new downloads so Aurral falls through to the next source. Leave at 15 to match QL → Tidarr Overflow."

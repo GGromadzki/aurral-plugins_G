@@ -11,7 +11,12 @@
 // and only then cancel the QL job. Anything that fails along the way leaves
 // the job untouched in QL.
 
+import { readFile, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+
 const MAX_PER_RUN = 10;
+const STATE_FILE = 'overflow-state.json';
+const TRACKING_TIMEOUT_MS = 6 * 60 * 60 * 1000;
 
 function baseOf(value) {
   return String(value || '').trim().replace(/\/+$/, '');
@@ -87,7 +92,7 @@ function readOptions(settings = {}) {
     tidarrUrl,
     qlCookie: String(settings.qlCookie || '').trim(),
     tidarrApiKey: String(settings.tidarrApiKey || '').trim(),
-    threshold: Number.isFinite(threshold) && threshold >= 1 ? Math.floor(threshold) : 15,
+    threshold: Number.isFinite(threshold) && threshold >= 1 ? Math.floor(threshold) : 10,
     dryRun: settings.dryRun === true,
   };
 }
@@ -322,8 +327,52 @@ export default {
     },
   },
 
-  async scheduled({ settings }) {
+  async scheduled({ settings, dataFolder }) {
     const opts = readOptions(settings);
+
+    // Reconcile jobs submitted to Tidarr by earlier runs: cancel the QL job
+    // only once Tidarr has finished. A Tidarr failure leaves the QL job
+    // queued as the fallback, so an album is never lost from both queues.
+    let tracked = [];
+    try {
+      const parsed = JSON.parse(await readFile(path.join(dataFolder, STATE_FILE), 'utf8'));
+      if (Array.isArray(parsed)) tracked = parsed;
+    } catch { /* no state yet */ }
+    if (!opts.dryRun && tracked.length) {
+      const queue = await tidarrQueueList(opts).catch(() => null);
+      if (queue) {
+        const keep = [];
+        for (const entry of tracked) {
+          const label = `${entry.artist || '?'} — ${entry.title || '?'}`;
+          const item = queue.find((i) => String(i.id) === String(entry.tidalId));
+          if (item?.status === 'error') {
+            console.log(`Overflow: Tidarr failed ${label}; QL job ${entry.qlJobId} stays queued (fallback).`);
+          } else if (!item) {
+            console.log(`Overflow: Tidarr no longer lists ${label}; QL job ${entry.qlJobId} left untouched.`);
+          } else if (item.status === 'finished') {
+            try {
+              const st = await qlFetch(opts, `/api/jobs/${encodeURIComponent(entry.qlJobId)}/status`);
+              const job = st.ok ? await st.json().catch(() => ({})) : {};
+              if (job.status === 'done') {
+                console.log(`Overflow: Tidarr finished ${label} and QL already downloaded it too; dropping tracking.`);
+              } else {
+                await cancelQlJob(opts, entry.qlJobId);
+                console.log(`Overflow: Tidarr finished ${label}; QL job ${entry.qlJobId} canceled.`);
+              }
+            } catch (e) {
+              console.log(`Overflow: Tidarr finished ${label}, but QL cancel failed (${e.message}); the QL copy may duplicate.`);
+            }
+          } else if (Date.now() - (entry.submittedAt || 0) > TRACKING_TIMEOUT_MS) {
+            console.log(`Overflow: Tidarr still busy with ${label} after 6h; giving up tracking, QL job left queued.`);
+          } else {
+            keep.push(entry);
+          }
+        }
+        tracked = keep;
+        await writeFile(path.join(dataFolder, STATE_FILE), JSON.stringify(tracked)).catch(() => {});
+      }
+    }
+
     const countRes = await qlFetch(opts, '/api/queue/count');
     if (!countRes.ok) throw new Error(`QL queue count answered ${countRes.status}`);
     const { count } = await countRes.json().catch(() => ({}));
@@ -333,11 +382,12 @@ export default {
     const listRes = await qlFetch(opts, '/api/jobs?status=pending&limit=100');
     if (!listRes.ok) throw new Error(`QL pending jobs answered ${listRes.status}`);
     const listed = await listRes.json().catch(() => ({}));
+    const trackedIds = new Set(tracked.map((e) => e.qlJobId));
     const pending = (Array.isArray(listed?.jobs) ? listed.jobs : [])
-      .filter((j) => j && j.id && (!j.kind || j.kind === 'download'))
+      .filter((j) => j && j.id && (!j.kind || j.kind === 'download') && !trackedIds.has(j.id))
       .sort((a, b) => createdTs(a) - createdTs(b));
     const excess = active - opts.threshold;
-    const overflow = pending.slice(Math.max(0, pending.length - excess), pending.length + 1).slice(-MAX_PER_RUN);
+    const overflow = pending.slice(Math.max(0, pending.length - excess)).slice(-MAX_PER_RUN);
     if (!overflow.length) return;
     console.log(`QL queue ${active} > threshold ${opts.threshold}: ${overflow.length} job(s) to overflow to Tidarr${opts.dryRun ? ' (dry run)' : ''}.`);
 
@@ -355,7 +405,7 @@ export default {
         continue;
       }
       if (opts.dryRun) {
-        console.log(`Overflow (dry run): would move ${label} to Tidarr album ${found.match.id} and cancel QL job ${job.id}.`);
+        console.log(`Overflow (dry run): would move ${label} to Tidarr album ${found.match.id}; QL job canceled after Tidarr finishes.`);
         continue;
       }
       try {
@@ -364,12 +414,15 @@ export default {
         console.log(`Overflow: Tidarr refused ${label} (${e.message}); stays in QL.`);
         continue;
       }
-      try {
-        await cancelQlJob(opts, job.id);
-        console.log(`Overflow: moved ${label} to Tidarr (album ${found.match.id}); QL job ${job.id} canceled.`);
-      } catch (e) {
-        console.log(`Overflow: ${label} is in Tidarr now, but QL cancel failed (${e.message}); it may download twice.`);
-      }
+      tracked.push({
+        qlJobId: job.id,
+        tidalId: String(found.match.id),
+        artist: String(job.artist || found.match.artist || ''),
+        title: String(job.title || found.match.album || ''),
+        submittedAt: Date.now(),
+      });
+      console.log(`Overflow: submitted ${label} to Tidarr (album ${found.match.id}); QL job ${job.id} will be canceled when Tidarr finishes.`);
     }
+    if (!opts.dryRun) await writeFile(path.join(dataFolder, STATE_FILE), JSON.stringify(tracked)).catch(() => {});
   },
 };
