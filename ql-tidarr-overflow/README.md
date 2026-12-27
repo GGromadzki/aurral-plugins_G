@@ -14,7 +14,7 @@ Anything that cannot be matched exactly, or that Tidarr refuses, simply stays in
 
 As a download source placed **before** Qobuz Librarian in your source priority, this plugin decides at grab time: QL queue at or below the threshold → no result, so the download goes to QL as usual; queue above the threshold → the Tidarr match is offered instead. No Tidal match also means no result, and the Qobuz Librarian plugin itself refuses queueing past its own `queueThreshold`, so Aurral then falls through to the next source (e.g. slskd).
 
-The 15-minute scheduled sweep remains as a safety net for albums queued directly in QL's web UI, which never passes through Aurral.
+The scheduled sweep remains as a safety net for albums queued directly in QL's web UI, which never passes through Aurral. On the NUC itself, a small host watcher (`tools/ql-tidarr-overflow.py`, systemd timer every 60 s) does the same job every minute — it reads QL's job database directly, so it is not delayed by Aurral's worker queue. Both share one tracking state file; whichever sees a Tidarr download finish cancels the QL job.
 
 ## Setup
 
