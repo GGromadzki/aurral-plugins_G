@@ -321,45 +321,79 @@ async function writeJsonSafe(file, value) {
   } catch {}
 }
 
-async function apiGet(userApi, path) {
+async function apiGet(userApi, path, timeoutMs = 15000) {
   const url = `${userApi.url}${path}`;
-  const res = await fetch(url, { headers: { 'X-Api-Key': userApi.key } });
-  if (!res.ok) {
-    const t = await res.text().catch(() => '');
-    throw new Error(`Aurral API ${res.status} for ${path}: ${t.slice(0, 200)}`);
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { signal: ctrl.signal, headers: { 'X-Api-Key': userApi.key } });
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '');
+      throw new Error(`Aurral API ${res.status} for ${path}: ${txt.slice(0, 200)}`);
+    }
+    return await res.json();
+  } finally {
+    clearTimeout(t);
   }
-  return res.json();
 }
 
-async function getArtistIndex(userApi, dataFolder) {
-  const cachePath = `${dataFolder}/artists-index.json`;
-  const cache = await readJsonSafe(cachePath, null);
-  const now = Date.now();
-  if (cache && cache.ts && (now - cache.ts) < 30 * 60 * 1000 && Array.isArray(cache.items)) {
-    return cache.items;
+// Run fn over list with at most `conc` calls in flight; preserves order.
+async function mapLimit(list, conc, fn) {
+  const out = new Array(list.length);
+  let next = 0;
+  async function worker() {
+    while (next < list.length) {
+      const i = next++;
+      out[i] = await fn(list[i], i);
+    }
   }
+  const n = Math.max(1, Math.min(conc, list.length || 1));
+  await Promise.all(Array.from({ length: n }, worker));
+  return out;
+}
 
-  // Fetch all artist pages in parallel (retry each page once on failure).
-  const first = await apiGet(userApi, '/library?kind=artists&pageSize=100&page=1');
+function payloadItems(payload) {
+  if (Array.isArray(payload)) return payload;
+  if (Array.isArray(payload?.items)) return payload.items;
+  if (Array.isArray(payload?.artists)) return payload.artists;
+  if (Array.isArray(payload?.albums)) return payload.albums;
+  return [];
+}
+
+// Aurral gives plugin pages ~5 seconds total. The library can hold tens of
+// thousands of artists, so a page must never rebuild the artist index (or
+// fetch every candidate artist's albums) inline: serve the cached index
+// immediately (stale-while-revalidate), fetch albums under a deadline, and
+// let the leftovers finish in the background for the next load.
+const ARTIST_INDEX_TTL_MS = 24 * 60 * 60 * 1000;
+const ALBUMS_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+let artistIndexMem = null; // { dataFolder, ts, items }
+let artistIndexInFlight = null; // { dataFolder, promise }
+const albumsMem = new Map(); // artistId -> { ts, albums }
+const albumsInFlight = new Set();
+
+async function fetchArtistIndexFromApi(userApi) {
+  const PAGE_SIZE = 100; // server-enforced maximum for /library
+  const first = await apiGet(userApi, `/library?kind=artists&pageSize=${PAGE_SIZE}&page=1&compact=true`);
   const total = Number(first.total || 0);
-  const pageSize = Number(first.pageSize || 100);
+  const pageSize = Number(first.pageSize || PAGE_SIZE);
   const pages = Math.max(1, Math.ceil(total / pageSize));
   const rest = [];
   for (let p = 2; p <= pages; p++) rest.push(p);
   const fetchPage = async (p) => {
+    const path = `/library?kind=artists&pageSize=${PAGE_SIZE}&page=${p}&compact=true`;
     try {
-      return await apiGet(userApi, `/library?kind=artists&pageSize=100&page=${p}`);
+      return await apiGet(userApi, path);
     } catch {
-      return apiGet(userApi, `/library?kind=artists&pageSize=100&page=${p}`).catch(() => null);
+      return apiGet(userApi, path).catch(() => null);
     }
   };
-  const restResults = await Promise.all(rest.map(fetchPage));
+  const restResults = await mapLimit(rest, 12, fetchPage);
   const all = [];
   let complete = true;
   const pushItems = (payload) => {
     if (!payload) { complete = false; return; }
-    const items = Array.isArray(payload?.items) ? payload.items : (Array.isArray(payload?.artists) ? payload.artists : []);
-    for (const it of items) {
+    for (const it of payloadItems(payload)) {
       if (!it || !it.id || !it.name) continue;
       all.push({ id: String(it.id), name: String(it.name), mbid: it.mbid || null });
     }
@@ -367,14 +401,67 @@ async function getArtistIndex(userApi, dataFolder) {
   pushItems(first);
   for (const r of restResults) pushItems(r);
   if (total > 0 && all.length < total) complete = false;
+  return { total, items: all, complete };
+}
 
-  // Only cache a complete index; a partial one would silently miss artists
-  // for the whole TTL and report their albums as not in the library.
-  if (complete) {
-    const out = { ts: now, total, items: all };
-    await writeJsonSafe(cachePath, out);
+// Starts (or joins) a single index rebuild for this data folder. The promise
+// is kept at module level so work started by a page that ran out of its time
+// budget keeps running in the background and populates the caches.
+function startArtistIndexFetch(userApi, dataFolder) {
+  if (artistIndexInFlight && artistIndexInFlight.dataFolder === dataFolder) {
+    return artistIndexInFlight.promise;
   }
-  return all;
+  const cachePath = `${dataFolder}/artists-index.json`;
+  const promise = (async () => {
+    const { total, items, complete } = await fetchArtistIndexFromApi(userApi);
+    const ts = Date.now();
+    // Only cache a complete index; a partial one would silently miss artists
+    // for the whole TTL and report their albums as not in the library.
+    if (complete) {
+      artistIndexMem = { dataFolder, ts, items };
+      await writeJsonSafe(cachePath, { ts, total, items });
+    }
+    return items;
+  })();
+  artistIndexInFlight = { dataFolder, promise };
+  const clear = () => {
+    if (artistIndexInFlight && artistIndexInFlight.promise === promise) artistIndexInFlight = null;
+  };
+  promise.then(clear, clear);
+  return promise;
+}
+
+// Returns the artist index items, or null when there is no cached copy yet
+// and building one would exceed `deadlineTs` (the build keeps running in the
+// background; the caller should degrade to "library unknown" for this load).
+async function getArtistIndex(userApi, dataFolder, deadlineTs = null) {
+  const now = Date.now();
+  if (artistIndexMem && artistIndexMem.dataFolder === dataFolder) {
+    if ((now - artistIndexMem.ts) >= ARTIST_INDEX_TTL_MS && userApi) {
+      startArtistIndexFetch(userApi, dataFolder).catch((e) => console.log(`Artist index refresh failed: ${e.message || e}`));
+    }
+    return artistIndexMem.items;
+  }
+  const cache = await readJsonSafe(`${dataFolder}/artists-index.json`, null);
+  if (cache && Array.isArray(cache.items) && cache.items.length) {
+    artistIndexMem = { dataFolder, ts: Number(cache.ts || 0), items: cache.items };
+    if ((now - artistIndexMem.ts) >= ARTIST_INDEX_TTL_MS && userApi) {
+      startArtistIndexFetch(userApi, dataFolder).catch((e) => console.log(`Artist index refresh failed: ${e.message || e}`));
+    }
+    return cache.items;
+  }
+  if (!userApi) throw new Error('No API access to build the artist index');
+  const promise = startArtistIndexFetch(userApi, dataFolder);
+  if (deadlineTs == null) return promise;
+  const remaining = deadlineTs - Date.now();
+  if (remaining <= 0) return null;
+  let timer = null;
+  const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve(null), remaining); });
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function artistTokens(s) {
@@ -402,40 +489,124 @@ function splitArtists(artistStr) {
   return parts.length ? parts : [String(artistStr || '').trim()].filter(Boolean);
 }
 
+// Normalized fields and lookup maps for an artist list, built once and
+// memoized per array (WeakMap): with a large library, re-normalizing every
+// artist name for every list item used to dominate page render time.
+const artistLookupCache = new WeakMap();
+function artistLookup(items) {
+  let l = artistLookupCache.get(items);
+  if (l) return l;
+  const enriched = items.map((a, i) => {
+    if (a && a._tokSet) return a;
+    const n = norm(a?.name);
+    const base = n.replace(/^(?:the\s+)?/, '').split(/\s+(?:feat|ft|featuring)\s+/)[0].trim();
+    const toks = base ? base.split(' ').filter(Boolean) : [];
+    return { ...a, _idx: i, _n: n, _base: base, _toks: toks, _tokSet: new Set(toks) };
+  });
+  const exactMap = new Map();
+  const tokenMap = new Map();
+  const push = (map, k, a) => {
+    const arr = map.get(k);
+    if (arr) arr.push(a);
+    else map.set(k, [a]);
+  };
+  for (const a of enriched) {
+    if (!a._n) continue;
+    push(exactMap, a._n, a);
+    if (a._base && a._base !== a._n) push(exactMap, a._base, a);
+    for (const t of a._toks) push(tokenMap, t, a);
+  }
+  l = { items: enriched, exactMap, tokenMap };
+  artistLookupCache.set(items, l);
+  return l;
+}
+
 function findArtistCandidates(artistIndex, listArtist) {
   const wanted = norm(listArtist);
   if (!wanted) return { exact: [], subset: [] };
   const wantedBase = wanted.replace(/^(?:the\s+)?/, '').split(/\s+(?:feat|ft|featuring)\s+/)[0].trim();
   const wantedToks = wantedBase.split(' ').filter(Boolean);
+  const { exactMap, tokenMap } = artistLookup(artistIndex);
+  const exactSeen = new Set();
   const exact = [];
-  const subset = [];
-  for (const a of artistIndex) {
-    const n = norm(a.name);
-    if (!n) continue;
-    const base = n.replace(/^(?:the\s+)?/, '').split(/\s+(?:feat|ft|featuring)\s+/)[0].trim();
-    if (n === wanted || base === wantedBase) {
+  for (const key of [wanted, wantedBase]) {
+    for (const a of exactMap.get(key) || []) {
+      if (exactSeen.has(a)) continue;
+      exactSeen.add(a);
       exact.push(a);
-      continue;
-    }
-    const toks = base.split(' ').filter(Boolean);
-    if (toks.length && wantedToks.length && (isTokenSubset(toks, wantedToks) || isTokenSubset(wantedToks, toks))) {
-      subset.push(a);
     }
   }
-  return { exact, subset: subset.slice(0, 3) };
+  exact.sort((x, y) => x._idx - y._idx);
+  const subset = [];
+  if (wantedToks.length) {
+    const wantedSet = new Set(wantedToks);
+    const unionSeen = new Set();
+    const union = [];
+    for (const t of wantedToks) {
+      for (const a of tokenMap.get(t) || []) {
+        if (unionSeen.has(a)) continue;
+        unionSeen.add(a);
+        union.push(a);
+      }
+    }
+    union.sort((x, y) => x._idx - y._idx);
+    for (const a of union) {
+      if (exactSeen.has(a)) continue;
+      const isSubset = wantedToks.every((t) => a._tokSet.has(t)) || a._toks.every((t) => wantedSet.has(t));
+      if (isSubset) subset.push(a);
+      if (subset.length >= 3) break;
+    }
+  }
+  return { exact, subset };
 }
 
 async function getArtistAlbums(userApi, artistId) {
   const data = await apiGet(userApi, `/library/albums?artistId=${encodeURIComponent(artistId)}&limit=200`);
-  const arr = Array.isArray(data) ? data : (Array.isArray(data?.items) ? data.items : Array.isArray(data?.albums) ? data.albums : []);
-  return arr.map((a) => ({
-    id: a.id,
-    title: String(a.title || a.albumName || ''),
-    artistName: String(a.artistName || ''),
-    releaseGroupMbid: a.releaseGroupMbid || null,
-    mbid: a.mbid || null,
-    releaseDate: a.releaseDate || null,
-  }));
+  const arr = payloadItems(data);
+  return arr.map((a) => {
+    const title = String(a.title || a.albumName || '');
+    return {
+      id: a.id,
+      title,
+      artistName: String(a.artistName || ''),
+      releaseGroupMbid: a.releaseGroupMbid || null,
+      mbid: a.mbid || null,
+      releaseDate: a.releaseDate || null,
+      _keys: titleKeys(title),
+    };
+  });
+}
+
+function cachedArtistAlbums(artistId) {
+  const hit = albumsMem.get(String(artistId));
+  if (hit && (Date.now() - hit.ts) < ALBUMS_CACHE_TTL_MS) return hit.albums;
+  return null;
+}
+
+async function fetchArtistAlbumsCached(userApi, artistId) {
+  const hit = cachedArtistAlbums(artistId);
+  if (hit) return hit;
+  const albums = await getArtistAlbums(userApi, artistId);
+  albumsMem.set(String(artistId), { ts: Date.now(), albums });
+  return albums;
+}
+
+// Continue fetching albums after the page deadline: results land in the
+// in-memory cache so the next load of the same list is instant.
+function fillAlbumsInBackground(userApi, artistIds) {
+  const missing = [...new Set(artistIds.map(String))].filter((id) => !cachedArtistAlbums(id) && !albumsInFlight.has(id));
+  if (!missing.length) return;
+  for (const id of missing) albumsInFlight.add(id);
+  (async () => {
+    try {
+      await mapLimit(missing, 12, async (id) => {
+        try { await fetchArtistAlbumsCached(userApi, id); } catch {}
+        return null;
+      });
+    } finally {
+      for (const id of missing) albumsInFlight.delete(id);
+    }
+  })().catch(() => {});
 }
 
 const EDITION_WORDS = new Set([
@@ -466,9 +637,9 @@ function titleKeys(s) {
   return keys;
 }
 
-function albumTitleMatch(want, have) {
+function albumTitleMatch(want, have, haveKeys = null) {
   const a = titleKeys(want);
-  const b = titleKeys(have);
+  const b = haveKeys || titleKeys(have);
   if (!a.size || !b.size) return false;
   for (const k of a) if (b.has(k)) return true;
   return false;
@@ -484,13 +655,20 @@ function releaseYearOf(album) {
   return m ? Number(m[1]) : null;
 }
 
-async function matchListItems(userApi, dataFolder, items, listYear) {
+const unknownItems = (items, warning) => items.map((it) => ({ ...it, inLibrary: null, match: null, artistCandidate: null, error: warning }));
+
+async function matchListItems(userApi, dataFolder, items, listYear, deadlineTs = null) {
+  const deadline = deadlineTs ?? (Date.now() + 2600);
   let artistIndex;
   try {
-    artistIndex = await getArtistIndex(userApi, dataFolder);
+    artistIndex = await getArtistIndex(userApi, dataFolder, deadline);
   } catch (e) {
     // If library lookup fails, return items with unknown status rather than failing the page.
-    return { items: items.map((it) => ({ ...it, inLibrary: null, match: null, artistCandidate: null, error: String(e.message || e) })), warning: String(e.message || e) };
+    return { items: unknownItems(items, String(e.message || e)), warning: String(e.message || e) };
+  }
+  if (!artistIndex) {
+    const warning = 'Library artist index is still building in the background; library spots will appear on the next load.';
+    return { items: unknownItems(items, warning), warning };
   }
 
   // Candidate artists per list item: full credited name plus per-part names
@@ -513,11 +691,21 @@ async function matchListItems(userApi, dataFolder, items, listYear) {
     ...c.parts.flatMap((p) => [...p.exact, ...p.subset]),
   ].map((a) => String(a.id))))];
   const albumsByArtistId = new Map();
-  const batchSize = 10;
-  for (let i = 0; i < uniqueIds.length; i += batchSize) {
-    const batch = uniqueIds.slice(i, i + batchSize);
+  const missingIds = [];
+  for (const id of uniqueIds) {
+    const hit = cachedArtistAlbums(id);
+    if (hit) albumsByArtistId.set(String(id), hit);
+    else missingIds.push(id);
+  }
+  const batchSize = 12;
+  for (let i = 0; i < missingIds.length; i += batchSize) {
+    if (Date.now() > deadline) {
+      fillAlbumsInBackground(userApi, missingIds.slice(i));
+      break;
+    }
+    const batch = missingIds.slice(i, i + batchSize);
     const results = await Promise.all(batch.map(async (id) => {
-      try { return [id, await getArtistAlbums(userApi, id)]; } catch { return [id, []]; }
+      try { return [id, await fetchArtistAlbumsCached(userApi, id)]; } catch { return [id, []]; }
     }));
     for (const [id, albums] of results) albumsByArtistId.set(String(id), albums);
   }
@@ -529,11 +717,13 @@ async function matchListItems(userApi, dataFolder, items, listYear) {
     // Full-name exact first, then per-part exact, then subsets. For generic
     // one-word titles the release year must agree with the list year when
     // known, to avoid false positives.
+    let incomplete = false;
     const tryArtists = (artists) => {
       for (const a of artists) {
-        const albums = albumsByArtistId.get(String(a.id)) || [];
+        const albums = albumsByArtistId.get(String(a.id));
+        if (!albums) { incomplete = true; continue; }
         const found = albums.find((al) => {
-          if (!albumTitleMatch(it.album, al.title)) return false;
+          if (!albumTitleMatch(it.album, al.title, al._keys)) return false;
           if (generic) {
             const y = releaseYearOf(al);
             if (y != null && listYear != null && y !== Number(listYear)) return false;
@@ -555,7 +745,7 @@ async function matchListItems(userApi, dataFolder, items, listYear) {
       name: p.name,
       candidate: p.exact[0] || p.subset[0] || null,
     }));
-    return { ...it, inLibrary: !!match, match, artistCandidate, artistParts };
+    return { ...it, inLibrary: match ? true : (incomplete ? null : false), match, artistCandidate, artistParts };
   });
   return { items: out, warning: null };
 }
@@ -583,9 +773,9 @@ function coverArtistOk(wantArtist, gotArtist) {
   return exact.length > 0 || subset.length > 0;
 }
 
-async function deezerCover(artist, album) {
+async function deezerCover(artist, album, timeoutMs = 1500) {
   const q = encodeURIComponent(`${artist} ${album}`);
-  const data = await fetchJson(`https://api.deezer.com/search/album?q=${q}&limit=5`, 1500);
+  const data = await fetchJson(`https://api.deezer.com/search/album?q=${q}&limit=5`, timeoutMs);
   const rows = Array.isArray(data?.data) ? data.data : [];
   let best = null;
   for (const r of rows) {
@@ -600,9 +790,9 @@ async function deezerCover(artist, album) {
   return best;
 }
 
-async function itunesCover(artist, album) {
+async function itunesCover(artist, album, timeoutMs = 1500) {
   const q = encodeURIComponent(`${artist} ${album}`);
-  const data = await fetchJson(`https://itunes.apple.com/search?term=${q}&entity=album&media=music&limit=5`, 1500);
+  const data = await fetchJson(`https://itunes.apple.com/search?term=${q}&entity=album&media=music&limit=5`, timeoutMs);
   const rows = Array.isArray(data?.results) ? data.results : [];
   let best = null;
   for (const r of rows) {
@@ -618,12 +808,12 @@ async function itunesCover(artist, album) {
   return best;
 }
 
-async function attachCovers(dataFolder, items) {
+async function attachCovers(dataFolder, items, deadlineTs = null) {
   const cachePath = `${dataFolder}/covers-v2.json`;
   const cache = (await readJsonSafe(cachePath, null)) || {};
   const now = Date.now();
   const keyOf = (it) => `${norm(it.artist)}|${norm(it.album)}`;
-  const deadline = Date.now() + 1500;
+  const deadline = deadlineTs ?? (Date.now() + 1500);
 
   const missing = [];
   for (const it of items) {
@@ -645,10 +835,12 @@ async function attachCovers(dataFolder, items) {
     if (Date.now() > deadline) break;
     const batch = missing.slice(i, i + batchSize);
     await Promise.all(batch.map(async (it) => {
-      let url = await deezerCover(it.artist, it.album).catch(() => null);
+      const remaining = () => deadline - Date.now();
+      if (remaining() < 250) { it.artworkUrl = null; it.coverSource = null; return; }
+      let url = await deezerCover(it.artist, it.album, Math.min(1200, remaining())).catch(() => null);
       let source = url ? 'deezer' : null;
-      if (!url && Date.now() <= deadline) {
-        url = await itunesCover(it.artist, it.album).catch(() => null);
+      if (!url && remaining() >= 250) {
+        url = await itunesCover(it.artist, it.album, Math.min(1200, remaining())).catch(() => null);
         source = url ? 'itunes' : null;
       }
       it.artworkUrl = url || null;
@@ -657,7 +849,11 @@ async function attachCovers(dataFolder, items) {
       changed = true;
     }));
   }
-  if (changed) await writeJsonSafe(cachePath, cache);
+  if (changed) {
+    const p = writeJsonSafe(cachePath, cache);
+    if (Date.now() < deadline) await p;
+    else void p;
+  }
   return items;
 }
 
@@ -673,13 +869,30 @@ function sortListItems(items) {
   });
 }
 
-async function getYearLists(year, dataFolder) {
-  const cachePath = `${dataFolder}/year-${year}-v3.json`;
-  const cache = await readJsonSafe(cachePath, null);
-  const now = Date.now();
-  if (cache && cache.ts && (now - cache.ts) < 6 * 60 * 60 * 1000 && Array.isArray(cache.items)) {
-    return cache.items;
-  }
+// Single-flight background refresh: stale-while-revalidate for list caches,
+// so a page never waits on a multi-page scrape when an older copy exists.
+const swrInFlight = new Map();
+function backgroundOnce(key, fn) {
+  if (swrInFlight.has(key)) return;
+  const p = (async () => {
+    try {
+      await fn();
+    } catch (e) {
+      console.log(`Background refresh failed (${key}): ${e.message || e}`);
+    }
+  })();
+  swrInFlight.set(key, p);
+  p.finally(() => {
+    if (swrInFlight.get(key) === p) swrInFlight.delete(key);
+  });
+}
+
+function listCacheFreshMs(year) {
+  // Past years are immutable once published; the current year can still grow.
+  return Number(year) < new Date().getFullYear() ? Infinity : 24 * 60 * 60 * 1000;
+}
+
+async function loadYearLists(year) {
   const items = await fetchCategoryItems(sourceForYear(year), year);
   const have = new Set(items.map((it) => norm(it.publication)));
   for (const [key, extra] of Object.entries(EXTRA_LISTS)) {
@@ -697,6 +910,22 @@ async function getYearLists(year, dataFolder) {
     });
   }
   sortListItems(items);
+  return items;
+}
+
+async function getYearLists(year, dataFolder) {
+  const cachePath = `${dataFolder}/year-${year}-v3.json`;
+  const cache = await readJsonSafe(cachePath, null);
+  const now = Date.now();
+  if (cache && Array.isArray(cache.items) && cache.ts) {
+    if ((now - cache.ts) < listCacheFreshMs(year)) return cache.items;
+    backgroundOnce(`year-${year}`, async () => {
+      const items = await loadYearLists(year);
+      await writeJsonSafe(cachePath, { ts: Date.now(), year, source: sourceForYear(year), items });
+    });
+    return cache.items;
+  }
+  const items = await loadYearLists(year);
   await writeJsonSafe(cachePath, { ts: now, year, source: sourceForYear(year), items });
   return items;
 }
@@ -899,15 +1128,20 @@ async function getListPage(year, slug, dataFolder) {
   const cachePath = `${dataFolder}/list-${year}-${slug}.json`;
   const cache = await readJsonSafe(cachePath, null);
   const now = Date.now();
-  if (cache && cache.ts && (now - cache.ts) < 6 * 60 * 60 * 1000 && Array.isArray(cache.items)) {
+  const load = async () => {
+    const url = `${BASE}/${year}/${slug}`;
+    const html = await fetchText(url);
+    const parsed = parseListPage(html);
+    const out = { ts: Date.now(), year, slug, url, title: parsed.title, items: parsed.items };
+    await writeJsonSafe(cachePath, out);
+    return out;
+  };
+  if (cache && cache.ts && Array.isArray(cache.items)) {
+    if ((now - cache.ts) < listCacheFreshMs(year)) return cache;
+    backgroundOnce(`list-${year}-${slug}`, load);
     return cache;
   }
-  const url = `${BASE}/${year}/${slug}`;
-  const html = await fetchText(url);
-  const parsed = parseListPage(html);
-  const out = { ts: now, year, slug, url, title: parsed.title, items: parsed.items };
-  await writeJsonSafe(cachePath, out);
-  return out;
+  return load();
 }
 
 function yearCards(currentYear, homeYear) {
@@ -957,7 +1191,11 @@ async function renderYearPage(year, dataFolder, homeYear) {
 }
 
 async function renderListPage(year, list, dataFolder, userApi) {
-  const matched = await matchListItems(userApi, dataFolder, list.items, year);
+  // Page budget is ~5s in the host: matching gets 2.6s, covers until 3.9s,
+  // and anything unfinished degrades to "unknown" / no cover for this load
+  // (background fills make the next load complete).
+  const startedAt = Date.now();
+  const matched = await matchListItems(userApi, dataFolder, list.items, year, startedAt + 2600);
   const inLib = matched.items.filter((x) => x.inLibrary === true).length;
   const unknown = matched.items.filter((x) => x.inLibrary === null).length;
 
@@ -969,7 +1207,7 @@ async function renderListPage(year, list, dataFolder, userApi) {
       : null;
     it.coverSource = it.artworkUrl ? 'coverartarchive' : null;
   }
-  await attachCovers(dataFolder, matched.items);
+  await attachCovers(dataFolder, matched.items, startedAt + 3900);
 
   // Card grid like the Library albums view: cover, album title (with ✓ when
   // owned), artist below, and "#rank · status" as meta. Cards support only
@@ -1293,21 +1531,31 @@ export default {
       return downloadResult(body, found.rg.title);
     },
 
-    async refreshLists({ page, settings, dataFolder }) {
+    async refreshLists({ page, settings, dataFolder, userApi, api }) {
       const fromPage = String(page || '').match(/(\d{4})/);
       const year = fromPage ? Number(fromPage[1]) : normalizeYear(settings?.defaultYear);
       const { ok, failed } = await prefetchExtraLists(year, dataFolder, settings).catch(() => ({ ok: 0, failed: 0 }));
       await clearYearCaches(dataFolder, year, true);
+      // Rebuild the artist index here (actions have a generous budget) so the
+      // next page load serves library matches from cache instead of timing out.
+      const apiForIndex = userApi || api;
+      if (apiForIndex?.url && apiForIndex?.key) {
+        await startArtistIndexFetch(apiForIndex, dataFolder).catch((e) => console.log(`Artist index rebuild failed: ${e.message || e}`));
+      }
       console.log(`Manual refresh for ${year}: ${ok} extra lists prefetched, ${failed} failed`);
       return { message: `Lists for ${year} refreshed (${ok} extra lists updated${failed ? `, ${failed} failed` : ''})`, refresh: 'page' };
     },
   },
 
-  async scheduled({ settings, dataFolder }) {
+  async scheduled({ settings, dataFolder, userApi, api }) {
     const nowYear = new Date().getFullYear();
     const year = SUPPORTED_YEARS.includes(nowYear) ? nowYear : SUPPORTED_YEARS[0];
     const { ok, failed } = await prefetchExtraLists(year, dataFolder, settings).catch(() => ({ ok: 0, failed: 0 }));
     await clearYearCaches(dataFolder, year, true);
+    const apiForIndex = userApi || api;
+    if (apiForIndex?.url && apiForIndex?.key) {
+      await startArtistIndexFetch(apiForIndex, dataFolder).catch((e) => console.log(`Scheduled artist index rebuild failed: ${e.message || e}`));
+    }
     console.log(`Scheduled refresh for current year ${year}: ${ok} extra lists prefetched, ${failed} failed`);
   },
 
