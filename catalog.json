@@ -77,7 +77,7 @@
     {
       "id": "year-end-lists",
       "name": "Year-End Lists",
-      "version": "0.10.0",
+      "version": "0.10.1",
       "api": 2,
       "description": "Browse year-end best-album lists from music publications (via yearendlists.com), sorted alphabetically by source. Shows which albums are already in your library.",
       "uses": [

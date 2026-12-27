@@ -1238,16 +1238,13 @@ async function renderListPage(year, list, dataFolder, userApi, pageStartedAt = D
 }
 
 function downloadResult(body, albumName) {
-  const album = body?.album || {};
   const queued = body?.queued !== false;
   const message = body?.success
     ? `"${albumName}" ${queued ? 'queued for download' : 'added to your Library'}`
     : `"${albumName}" request sent`;
-  const out = { message };
-  if (album?.id) out.destination = { type: 'album', albumId: Number(album.id) };
-  else if (album?.releaseGroupMbid) out.destination = { type: 'album', releaseGroupMbid: album.releaseGroupMbid };
-  else if (album?.mbid) out.destination = { type: 'album', releaseGroupMbid: album.mbid };
-  return out;
+  // No destination on purpose: stay on the list page so several albums can
+  // be queued in a row without the host opening each album's details.
+  return { message };
 }
 
 function mbEscape(s) {
