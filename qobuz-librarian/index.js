@@ -228,7 +228,9 @@ async function countFiledFiles(settings, artist, title) {
     for (const e of entries) {
       if (e.isFile() && exts.has(path.extname(e.name).toLowerCase())) here++;
       else if (e.isDirectory() && depth > 0) {
-        const nameHit = normalize(e.name).startsWith(normalize(title));
+        // Album folders may carry a "[year] " prefix (final library scheme).
+        const cleanName = e.name.replace(/^\[\d{4}\]\s*/, "");
+        const nameHit = normalize(cleanName).startsWith(normalize(title));
         const child = await walk(path.join(dir, e.name), depth - 1);
         if (nameHit) best = Math.max(best, child);
       }
