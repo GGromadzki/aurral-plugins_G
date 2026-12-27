@@ -1,7 +1,7 @@
 {
   "id": "qobuz-librarian",
   "name": "Qobuz Librarian",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "api": 2,
   "description": "Downloads albums through Qobuz Librarian (streamrip + beets). QL files each album into the library itself, and Aurral plays it from there.",
   "uses": [
@@ -22,6 +22,19 @@
       "type": "password",
       "required": true,
       "help": "Value of the ql_session_8666 cookie in your browser (DevTools → Application → Cookies for the QL address), while signed in to QL. Needed because the plugin queues downloads through the web UI."
+    },
+    {
+      "key": "tidarrUrl",
+      "label": "Tidarr URL (overflow)",
+      "type": "text",
+      "default": "http://192.168.100.14:8484",
+      "help": "When QL's queue is past the threshold below, downloads route to Tidarr at this URL instead. Tidarr should file into the same library folder with the same naming as QL."
+    },
+    {
+      "key": "tidarrApiKey",
+      "label": "Tidarr API key (overflow)",
+      "type": "password",
+      "help": "Contents of Tidarr's .tidarr-api-key file. Only used for overflow routing when QL is busy."
     },
     {
       "key": "queueThreshold",

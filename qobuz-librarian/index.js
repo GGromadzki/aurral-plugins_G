@@ -242,6 +242,99 @@ async function countFiledFiles(settings, artist, title) {
   return best;
 }
 
+// --- Tidarr overflow (used when QL's queue is past the threshold) ---
+// Tidarr is configured to file into the same library folder with the same
+// naming as QL, so Aurral sees no difference. Albums are matched exactly
+// (normalized artist + title) via Tidarr's Lidarr indexer search endpoint.
+
+function tidarrBase(settings) {
+  return String(settings?.tidarrUrl || "").trim().replace(/\/+$/, "");
+}
+
+function tidarrHeaders(settings, extra = {}) {
+  const headers = { ...extra };
+  const key = String(settings?.tidarrApiKey || "").trim();
+  if (key) headers["x-api-key"] = key;
+  return headers;
+}
+
+function xmlUnescape(s) {
+  return String(s || "")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, "&");
+}
+
+function parseTidarrItems(xml) {
+  const out = [];
+  const seen = new Set();
+  for (const block of String(xml || "").matchAll(/<item>([\s\S]*?)<\/item>/g)) {
+    const item = block[1];
+    const enc = item.match(/<enclosure[^>]*url="([^"]*)"/);
+    const idM = enc?.[1]?.match(/\/download\/(\d+)\//);
+    if (!idM || seen.has(idM[1])) continue;
+    seen.add(idM[1]);
+    const attr = (name) => {
+      const m = item.match(new RegExp(`<newznab:attr name="${name}" value="([^"]*)"`));
+      return m ? xmlUnescape(m[1]) : "";
+    };
+    out.push({ id: idM[1], artist: attr("artist"), album: attr("album"), year: attr("year"), tracks: attr("tracks"), type: attr("type") });
+  }
+  return out;
+}
+
+async function findTidalAlbum(settings, artist, title) {
+  const base = tidarrBase(settings);
+  if (!base || !artist || !title) return null;
+  const q = encodeURIComponent(`${artist} ${title}`.trim());
+  const res = await fetch(`${base}/api/lidarr?t=search&q=${q}`, {
+    headers: tidarrHeaders(settings),
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!res.ok) throw new Error(`Tidarr search answered ${res.status}`);
+  const xml = await res.text();
+  const candidates = parseTidarrItems(xml).filter((c) => {
+    const t = String(c.type || "").toUpperCase();
+    return !t || t === "ALBUM" || t === "EP";
+  });
+  return candidates.find((c) => normalize(c.artist) === normalize(artist) && normalize(c.album) === normalize(title)) || null;
+}
+
+async function submitToTidarr(settings, tidal) {
+  const base = tidarrBase(settings);
+  const res = await fetch(`${base}/api/save`, {
+    method: "POST",
+    headers: tidarrHeaders(settings, { "Content-Type": "application/json" }),
+    body: JSON.stringify({
+      item: {
+        id: String(tidal.id),
+        artist: tidal.artist,
+        title: tidal.album,
+        type: "album",
+        status: "queue_download",
+        quality: "high",
+        url: `https://www.tidal.com/album/${tidal.id}`,
+        source: "ql-overflow",
+      },
+    }),
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!res.ok) throw new Error(`Tidarr refused the download (HTTP ${res.status})`);
+}
+
+async function tidarrQueueList(settings) {
+  const base = tidarrBase(settings);
+  const res = await fetch(`${base}/api/queue/list?limit=200`, {
+    headers: tidarrHeaders(settings),
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!res.ok) throw new Error(`Tidarr queue answered ${res.status}`);
+  const body = await res.json().catch(() => ({}));
+  return Array.isArray(body?.queue) ? body.queue : [];
+}
+
 export default {
   async test({ settings }) {
     if (!base(settings)) throw new Error("QL URL is not set");
@@ -293,16 +386,24 @@ export default {
     async downloadAlbum({ settings, result, album }) {
       if (!result?.id) throw new Error("QL download needs a Qobuz album id");
       await requireWebMode(settings);
-      // Queue guard: past the threshold, refuse so Aurral falls through to
-      // the next source instead of piling more work into QL.
+      const artist0 = result.artist || album?.artist || "";
+      const title0 = result.title || album?.title || "";
+      // Queue guard: past the threshold, route to Tidarr instead of piling
+      // more work into QL. No exact Tidarr match means refuse, so Aurral
+      // falls through to the next source.
       const thresholdRaw = Number(settings?.queueThreshold);
-      const threshold = Number.isFinite(thresholdRaw) && thresholdRaw >= 1 ? Math.floor(thresholdRaw) : 15;
+      const threshold = Number.isFinite(thresholdRaw) && thresholdRaw >= 1 ? Math.floor(thresholdRaw) : 10;
       const countRes = await ql("/api/queue/count", settings).catch(() => null);
       if (countRes?.ok) {
         const body = await countRes.json().catch(() => ({}));
         const active = Number(body.count || 0);
-        if (active > threshold)
-          throw new Error(`QL queue is full (${active} active, limit ${threshold}) — falling back to the next source`);
+        if (active > threshold) {
+          const tidal = await findTidalAlbum(settings, artist0, title0).catch(() => null);
+          if (!tidal)
+            throw new Error(`QL queue is full (${active} active, limit ${threshold}) and no exact Tidarr match — falling back to the next source`);
+          await submitToTidarr(settings, tidal);
+          return { pending: `tidal:${tidal.id}@${tidal.tracks || ""}` };
+        }
       }
       const res = await postForm(settings, "/download", { album_id: result.id });
       const location = res.headers.get("location") || "";
@@ -324,7 +425,20 @@ export default {
     },
 
     async status({ settings, id }) {
-      const [jobId, , trackCountRaw, , who] = String(id || "").split("@");
+      const rawId = String(id || "");
+      if (rawId.startsWith("tidal:")) {
+        const [tidalId, trackCountRaw] = rawId.slice("tidal:".length).split("@");
+        if (!tidalId) throw new Error("Tidarr pending id is empty");
+        const queue = await tidarrQueueList(settings);
+        const item = queue.find((i) => String(i.id) === tidalId);
+        if (!item) throw new Error("Tidarr no longer knows this download (its queue was cleared?)");
+        if (item.status === "finished")
+          return { done: true, filed: Number(trackCountRaw) || Number(item.tracks || item.numberOfTracks) || 1 };
+        if (item.status === "error")
+          throw new Error(`Tidarr download failed for album ${tidalId}`);
+        return { done: false };
+      }
+      const [jobId, , trackCountRaw, , who] = rawId.split("@");
       if (!jobId) throw new Error("QL pending id is empty");
       const res = await ql(`/api/jobs/${encodeURIComponent(jobId)}/status`, settings);
       if (res.status === 401)
@@ -354,7 +468,21 @@ export default {
     },
 
     async discard({ settings, id }) {
-      const jobId = String(id || "").split("@")[0];
+      const rawId = String(id || "");
+      if (rawId.startsWith("tidal:")) {
+        const tidalId = rawId.slice("tidal:".length).split("@")[0];
+        if (!tidalId) return;
+        try {
+          await fetch(`${tidarrBase(settings)}/api/remove`, {
+            method: "DELETE",
+            headers: tidarrHeaders(settings, { "Content-Type": "application/json" }),
+            body: JSON.stringify({ id: tidalId }),
+            signal: AbortSignal.timeout(15_000),
+          });
+        } catch { /* best effort */ }
+        return;
+      }
+      const jobId = rawId.split("@")[0];
       if (!jobId) return;
       try {
         await postForm(settings, `/jobs/${encodeURIComponent(jobId)}/cancel`, {});
