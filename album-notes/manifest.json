@@ -1,0 +1,44 @@
+{
+  "id": "album-notes",
+  "name": "Album Notes",
+  "version": "0.5.0",
+  "api": 2,
+  "requires": [
+    "sections"
+  ],
+  "description": "At the top of album pages: a star rating (MusicBrainz, then Discogs, then Wikipedia review scores) and a link to the album's Wikipedia article. No article text is fetched.",
+  "uses": [
+    "en.wikipedia.org",
+    "pl.wikipedia.org",
+    "musicbrainz.org",
+    "api.discogs.com"
+  ],
+  "settings": [
+    {
+      "key": "wikiLang",
+      "label": "Wikipedia language",
+      "type": "select",
+      "options": [
+        {
+          "value": "en",
+          "label": "English"
+        },
+        {
+          "value": "pl",
+          "label": "Polski"
+        }
+      ],
+      "help": "Language of the Wikipedia article the link points to. English has the most album articles."
+    },
+    {
+      "key": "discogsToken",
+      "label": "Discogs token (optional fallback rating)",
+      "type": "password",
+      "help": "Free token from discogs.com/settings/developers. Only used when MusicBrainz has no rating for the album; without it this fallback is skipped."
+    }
+  ],
+  "test": true,
+  "sections": [
+    "album"
+  ]
+}

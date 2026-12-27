@@ -1,0 +1,44 @@
+{
+  "id": "qobuz-librarian",
+  "name": "Qobuz Librarian",
+  "version": "0.1.0",
+  "api": 2,
+  "description": "Downloads albums through Qobuz Librarian (streamrip + beets). QL files each album into the library itself, and Aurral plays it from there.",
+  "uses": [
+    "Your Qobuz Librarian server"
+  ],
+  "settings": [
+    {
+      "key": "url",
+      "label": "QL URL",
+      "type": "text",
+      "required": true,
+      "placeholder": "http://localhost:8666",
+      "help": "Address of the Qobuz Librarian web UI, like http://localhost:8666"
+    },
+    {
+      "key": "sessionCookie",
+      "label": "QL session cookie",
+      "type": "password",
+      "required": true,
+      "help": "Value of the ql_session_8666 cookie in your browser (DevTools → Application → Cookies for the QL address), while signed in to QL. Needed because the plugin queues downloads through the web UI."
+    },
+    {
+      "key": "musicDir",
+      "label": "QL music folder (in Aurral)",
+      "type": "text",
+      "placeholder": "/ql-music",
+      "help": "Path inside the Aurral container where the QL music folder is mounted. Only used to count filed files when QL reports none."
+    }
+  ],
+  "test": true,
+  "downloadSource": {
+    "tracks": false,
+    "albums": true,
+    "keeps": true,
+    "input": {
+      "label": "Qobuz album URL",
+      "placeholder": "https://open.qobuz.com/album/…"
+    }
+  }
+}

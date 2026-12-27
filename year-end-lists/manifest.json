@@ -1,0 +1,80 @@
+{
+  "id": "year-end-lists",
+  "name": "Year-End Lists",
+  "version": "0.8.1",
+  "api": 2,
+  "requires": [
+    "pages",
+    "homePages",
+    "userAccess"
+  ],
+  "description": "Browse year-end best-album lists from music publications (via yearendlists.com), sorted alphabetically by source. Shows which albums are already in your library.",
+  "uses": [
+    "www.yearendlists.com",
+    "coverartarchive.org",
+    "api.deezer.com",
+    "itunes.apple.com",
+    "musicbrainz.org",
+    "placehold.co",
+    "Crawl4AI (self-hosted)"
+  ],
+  "schedule": "24h",
+  "actions": [
+    {
+      "id": "openArtist",
+      "label": "Open artist",
+      "target": "page"
+    },
+    {
+      "id": "downloadAlbum",
+      "label": "Download album",
+      "target": "page"
+    },
+    {
+      "id": "refreshLists",
+      "label": "Update lists for current year",
+      "target": "page"
+    }
+  ],
+  "settings": [
+    {
+      "key": "crawl4aiUrl",
+      "label": "Crawl4AI URL",
+      "type": "text",
+      "default": "http://localhost:11235",
+      "help": "Self-hosted Crawl4AI service used to render JS-heavy publication pages for direct lists."
+    },
+    {
+      "key": "crawl4aiToken",
+      "label": "Crawl4AI token (optional override)",
+      "type": "password",
+      "help": "Leave empty to read the token from the token file below."
+    },
+    {
+      "key": "crawl4aiTokenFile",
+      "label": "Crawl4AI token file",
+      "type": "text",
+      "default": "/run/secrets/crawl4ai-token",
+      "help": "Server-side file containing the Crawl4AI API token."
+    },
+    {
+      "key": "defaultYear",
+      "label": "Default year",
+      "type": "number",
+      "default": 2026,
+      "min": 2000,
+      "max": 2099,
+      "help": "Year shown when opening the Lists home page."
+    }
+  ],
+  "test": true,
+  "pages": {
+    "home": {
+      "title": "Lists",
+      "page": "home",
+      "description": "Best-of-year album lists from music magazines and sites"
+    }
+  },
+  "userAccess": true,
+  "apiAccess": true
+}
